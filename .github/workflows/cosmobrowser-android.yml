@@ -1,0 +1,108 @@
+name: CosmoBrowser Android Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: Target Android ABI
+        type: choice
+        options: [arm64-v8a, x86_64]
+        default: arm64-v8a
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ARDIA_MOBILE_PROFILE: mobile-ci
+      CARGO_PROFILE_MOBILE_CI_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CORE_ABI: ${{ inputs.abi || 'arm64-v8a' }}
+    steps:
+      - name: Free disk space for Android & Rust build
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost || true
+          df -h
+
+      - name: Checkout CosmoBrowser overlay
+        uses: actions/checkout@v4
+        with:
+          path: cosmo
+          persist-credentials: false
+
+      - name: Checkout base engine at pinned commit
+        run: |
+          set -euo pipefail
+          BASE="$(tr -d '[:space:]' < cosmo/BASE_COMMIT)"
+          git init base
+          cd base
+          git remote add origin https://github.com/ardia-browser/ardia.git
+          git fetch --depth 1 origin "$BASE"
+          git checkout FETCH_HEAD
+          cp -r ../cosmo/overlay/* ./
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-${{ hashFiles('base/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install Android SDK components
+        run: |
+          set -euo pipefail
+          ndk="$(sed -n 's/^ndkVersion=//p' base/mobile/core/android/core.properties)"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;$ndk"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/$ndk" >> "$GITHUB_ENV"
+
+      - name: Build Rust mobile core for Android
+        working-directory: base
+        run: scripts/mobile/build-android-core.sh --abi "$CORE_ABI" --profile mobile-ci
+
+      - name: Build CosmoBrowser Debug APK
+        working-directory: base/apps/android
+        env:
+          ARDIA_MOBILE_PREBUILT: "1"
+        run: |
+          ./gradlew -Pardia.core.abis="$CORE_ABI" -Pardia.core.prebuilt=true --no-daemon --parallel \
+            :app:assembleDebug
+
+      - name: Upload CosmoBrowser Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CosmoBrowser-${{ env.CORE_ABI }}-debug
+          path: base/apps/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+      - name: Run CosmoBrowser extension unit tests
+        working-directory: base/apps/android
+        env:
+          ARDIA_MOBILE_PREBUILT: "1"
+        run: |
+          ./gradlew -Pardia.core.abis="$CORE_ABI" -Pardia.core.prebuilt=true --no-daemon \
+            :app:testDebugUnitTest --tests "com.ardia.android.extensions.*"
