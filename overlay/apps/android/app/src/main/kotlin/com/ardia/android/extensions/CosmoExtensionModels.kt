@@ -121,7 +121,7 @@ internal fun JSONArray?.toStringList(): List<String> {
 }
 
 /**
- * Matches Chrome match patterns (`<all_urls>`, `*://*.example.com/*`) and
+ * Matches Chrome match patterns (`<all_urls>` or scheme/host/path globs) and
  * Userscript `@match` / `@include` glob patterns against a page URL.
  */
 object ExtensionUrlMatcher {
